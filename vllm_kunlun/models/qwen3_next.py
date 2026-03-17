@@ -5,8 +5,8 @@
 from collections.abc import Iterable
 from itertools import islice
 
-import kunlun_ops
 import torch
+import kunlun_ops
 from einops import rearrange
 from torch import nn
 from transformers.activations import ACT2FN
@@ -562,17 +562,13 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         if attn_metadata is None:
             # V1 profile run
             return
-
         assert isinstance(attn_metadata, dict)
         attn_metadata = attn_metadata[self.prefix]
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         has_initial_state = attn_metadata.has_initial_state
-        has_initial_state_cpu = attn_metadata.has_initial_state_cpu
         spec_query_start_loc = attn_metadata.spec_query_start_loc
         non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
-        non_spec_query_start_loc_cpu = attn_metadata.non_spec_query_start_loc_cpu
         spec_sequence_masks = attn_metadata.spec_sequence_masks
-        spec_token_masks = attn_metadata.spec_token_masks
         spec_token_indx = attn_metadata.spec_token_indx
         non_spec_token_indx = attn_metadata.non_spec_token_indx
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
@@ -595,22 +591,24 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
 
+        # split speculative and non-speculative
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
             else:
-                mixed_qkv_spec = mixed_qkv[spec_token_masks]
-                mixed_qkv_non_spec = mixed_qkv[~spec_token_masks]
+                mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
+                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
         else:
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
 
         # 1.1: Process the multi-query part
+            # update conv state
         if spec_sequence_masks is not None:
             mixed_qkv_spec = causal_conv1d_update(
                 mixed_qkv_spec,
-                conv_state,
+                conv_state,        
                 conv_weights,
                 self.conv1d.bias,
                 self.activation,
@@ -623,10 +621,13 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 validate_data=False,
             )
 
-        # 1.2: Process the remaining part
+        # 1.2: Process the non-speculative part
+        # 1.2.1 Process the prefill part
         if attn_metadata.num_prefills > 0:
             # - "cache_indices" updates the conv_state cache in positions
             #   pointed to by "state_indices_tensor"
+
+            # use conv1d_fn mode, calculate result from initial state or cache state
             mixed_qkv_non_spec = causal_conv1d_fn(
                 mixed_qkv_non_spec,
                 conv_weights,
@@ -634,14 +635,13 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 activation=self.activation,
                 conv_states=conv_state,
                 has_initial_state=has_initial_state,
-                has_initial_state_cpu=has_initial_state_cpu,
                 cache_indices=non_spec_state_indices_tensor,
-                cache_indices_cpu=non_spec_state_indices_tensor_cpu,
                 query_start_loc=non_spec_query_start_loc,
-                query_start_loc_cpu=non_spec_query_start_loc_cpu,
                 metadata=attn_metadata,
             )
+        # 1.2.2 Process the decode part
         elif attn_metadata.num_decodes > 0:
+            # use conv1d_update mode, update delta part
             mixed_qkv_non_spec = causal_conv1d_update(
                 mixed_qkv_non_spec,
                 conv_state,
@@ -659,16 +659,19 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
         else:
             mixed_qkv_non_spec = None
 
+        # split qkv_conv result
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
         query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
             mixed_qkv_non_spec
         )
 
+        # calculate g(alpha) and beta for speculative and non-speculative parts
         beta = b.sigmoid()
 
         g = ops.fused_gdn_gating(self.A_log.float(), a, self.dt_bias.float())
         g, beta = map(lambda x: rearrange(x, "l d -> 1 l d"), (g, beta))
 
+        # split g and beta
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 g_spec = g
@@ -676,10 +679,10 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 g_non_spec = None
                 beta_non_spec = None
             else:
-                g_spec = g[:, spec_token_masks]
-                beta_spec = beta[:, spec_token_masks]
-                g_non_spec = g[:, ~spec_token_masks]
-                beta_non_spec = beta[:, ~spec_token_masks]
+                g_spec = g.index_select(1, spec_token_indx)
+                beta_spec = beta.index_select(1, spec_token_indx)
+                g_non_spec = g.index_select(1, non_spec_token_indx)
+                beta_non_spec = beta.index_select(1, non_spec_token_indx)
         else:
             g_spec = None
             beta_spec = None
@@ -707,11 +710,44 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
             core_attn_out_spec, last_recurrent_state = None, None
 
         # 2.2: Process the remaining part
+
+        # 2.2.1 prefill part
         if attn_metadata.num_prefills > 0:
-            initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
-            initial_state = initial_state * has_initial_state.view(
-                has_initial_state.shape[0], 1, 1, 1
+            
+            # create slot_mapping
+            slot_mapping = torch.full(
+                (ssm_state.shape[0],), -1, dtype=torch.int32, device="cuda"
             )
+            slot_mapping[non_spec_state_indices_tensor] = torch.arange(
+                len(non_spec_state_indices_tensor), dtype=torch.int32, device="cuda"
+            )
+
+            # prepare initial state
+            initial_state_shape = (
+                non_spec_state_indices_tensor.shape + ssm_state.shape[1:]
+            )
+            initial_state = torch.empty(
+                initial_state_shape, dtype=ssm_state.dtype, device=ssm_state.device
+            )
+            initial_state = initial_state.view(
+                initial_state.shape[0], 1, -1, initial_state.shape[-1]
+            )
+            cast_ssm_state = ssm_state.view(ssm_state.shape[0], -1, ssm_state.shape[-1])
+
+            # call state from cache
+            kunlun_ops.reshape_and_cache_flash(
+                cast_ssm_state,
+                cast_ssm_state,
+                initial_state,
+                initial_state,
+                slot_mapping,
+            )
+            initial_state = initial_state.view(initial_state_shape)
+
+            # zero pad with no initial state
+            initial_state[~has_initial_state, ...] = 0
+
+            # chunk gated delta rule
             initial_state = initial_state.transpose(-1, -2).contiguous()
             (
                 core_attn_out_non_spec,
@@ -727,24 +763,21 @@ class Qwen3NextGatedDeltaNet(nn.Module, MambaBase):
                 use_qk_l2norm_in_kernel=True,
                 cu_seqlens=non_spec_query_start_loc,
             )
+
             # Init cache
             last_recurrent_state = (
                 last_recurrent_state.transpose(-1, -2)
                 .contiguous()
                 .to(ssm_state.dtype)
-                .view(last_recurrent_state.shape[0], -1, last_recurrent_state.shape[-1])
-            )
-            cast_ssm_state = ssm_state.view(
-                ssm_state.shape[0], 1, -1, ssm_state.shape[-1]
             )
 
-            kunlun_ops.reshape_and_cache_flash(
-                last_recurrent_state,
-                last_recurrent_state,
-                cast_ssm_state,
-                cast_ssm_state,
-                non_spec_state_indices_tensor,
+            # update ssm_state
+            ssm_state[non_spec_state_indices_tensor] = last_recurrent_state.to(
+                ssm_state.dtype
             )
+
+
+        # 2.2.2 decode part
         elif attn_metadata.num_decodes > 0:
             core_attn_out_non_spec, last_recurrent_state = (
                 fused_recurrent_gated_delta_rule(
@@ -840,7 +873,6 @@ class Qwen3NextAttention(nn.Module):
             rope_parameters=config.rope_parameters,
             dual_chunk_attention_config=self.dual_chunk_attention_config,
         )
-        self.rotary_dim = self.rotary_emb.rotary_dim
 
         self.attn = Attention(
             self.num_heads,
@@ -869,49 +901,26 @@ class Qwen3NextAttention(nn.Module):
     ):
         qkv, _ = self.qkv_proj(hidden_states)
 
-        # MRoPE (multimodal) passes positions as [3, num_tokens] (T/H/W dims).
-        # The fused XPU kernel xspeedgate_ops.split_norm_rope_neox only supports
-        # 1-D positions [num_tokens], so fall back to the non-fused path when
-        # a 2-D MRoPE position tensor is detected.
-        if positions.dim() == 2:
-            # --- Non-fused fallback path for MRoPE positions ---
-            # Split qkv (and gate if attn_output_gate is enabled)
-            if self.attn_output_gate:
-                q_gate, k, v = qkv.split(
-                    [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
-                )
-                orig_shape = q_gate.shape[:-1]
-                q_gate = q_gate.view(*orig_shape, self.num_heads, -1)
-                q, gate = torch.chunk(q_gate, 2, dim=-1)
-                q = q.reshape(*orig_shape, -1)
-                gate = gate.reshape(*orig_shape, -1)
-            else:
-                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-            q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(
-                -1, self.num_heads * self.head_dim
+        if self.attn_output_gate:
+            q_gate, k, v = qkv.split(
+                [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
             )
-            k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(
-                -1, self.num_kv_heads * self.head_dim
-            )
-
-            q, k = self.rotary_emb(positions, q, k)
+            orig_shape = q_gate.shape[:-1]
+            q_gate = q_gate.view(*orig_shape, self.num_heads, -1)
+            q, gate = torch.chunk(q_gate, 2, dim=-1)
+            q = q.reshape(*orig_shape, -1)
+            gate = gate.reshape(*orig_shape, -1)
         else:
-            # --- Fused path for standard 1-D positions ---
-            q, k, v, gate = torch.ops.xspeedgate_ops.split_norm_rope_neox(
-                qkv=qkv,
-                q_weights=self.q_norm.weight,
-                k_weights=self.k_norm.weight,
-                positions=positions,
-                cos_sin_cache=self.rotary_emb.cos_sin_cache,
-                q_size=self.q_size,
-                kv_size=self.kv_size,
-                num_q_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                rotary_dim=self.rotary_dim,
-                attn_output_gate=self.attn_output_gate,
-            )
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+
+        q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(
+            -1, self.num_heads * self.head_dim
+        )
+        k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(
+            -1, self.num_kv_heads * self.head_dim
+        )
+
+        q, k = self.rotary_emb(positions, q, k)
 
         attn_output = self.attn(q, k, v)
 
